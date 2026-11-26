@@ -366,6 +366,54 @@
   .dino.d3{ width:80px; bottom:220px; right:50px; opacity:0.22; transform:rotate(-12deg); }
   .dino.d4{ width:60px; bottom:24px; left:360px; opacity:0.18; transform:rotate(6deg); }
 
+  /* Tela de login */
+  .login-backdrop{
+    display:none;
+    position: fixed;
+    inset: 0;
+    background: var(--bg);
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 100;
+  }
+  .login-backdrop.open{ display:flex; }
+  .login-card{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px;
+    width: 100%;
+    max-width: 320px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: var(--shadow);
+  }
+  .login-card h2{ margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+  .login-card input{
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 15px;
+    font-family: inherit;
+  }
+  .login-card input:focus{ outline: none; border-color: var(--accent); }
+  .login-card button{
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    padding: 10px;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .login-card button:disabled{ opacity: .6; cursor: default; }
+  .login-error{ color: var(--danger); font-size: 13px; min-height: 16px; }
+
   /* Tab management panel */
   .edit-panel{
     display:none;
@@ -940,7 +988,17 @@
       <ul class="done-list" id="done-list"></ul>
     </div>
 
-    <footer>Salvo automaticamente neste navegador</footer>
+    <footer>Salvo na sua conta · <span id="logout-btn" style="text-decoration:underline;cursor:pointer;">sair</span></footer>
+  </div>
+
+  <div class="login-backdrop" id="login-backdrop">
+    <form class="login-card" id="login-form" autocomplete="on">
+      <h2>Entrar</h2>
+      <input id="login-user" type="text" placeholder="Usuário" autocomplete="username" autocapitalize="none" spellcheck="false">
+      <input id="login-pass" type="password" placeholder="Senha" autocomplete="current-password">
+      <div class="login-error" id="login-error"></div>
+      <button type="submit" id="login-btn">Entrar</button>
+    </form>
   </div>
 
   <div class="theme-wrap">
@@ -1084,6 +1142,10 @@
       categories = DEFAULT_CATEGORIES.map(c=>({...c}));
     }
 
+    normalize();
+  }
+
+  function normalize(){
     const validIds = categories.map(c=>c.id);
     notes.forEach(n=>{
       if(!Array.isArray(n.items)){
@@ -1118,11 +1180,153 @@
     }
   }
 
-  function save(){
-    try{
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({notes, categories}));
-    }catch(e){ /* ignore */ }
+  // ---- Conta e sincronização (Supabase) ----
+  const SB_URL = "https://cwyvlufvwcktlwgxewex.supabase.co";
+  const SB_KEY = "sb_publishable_LPQvJsGgJ4Ho7mZT5gOu4g_TzLUDVW-";
+  const SESSION_KEY = STORAGE_KEY + "-sessao";
+  const LEGACY_USER = "pedro"; // quem herda as notas antigas deste navegador
+  let session = null;
+  let saveTimer = null;
+  let remoteReady = false;
+
+  const loginBackdrop = document.getElementById("login-backdrop");
+  const loginForm = document.getElementById("login-form");
+  const loginUser = document.getElementById("login-user");
+  const loginPass = document.getElementById("login-pass");
+  const loginError = document.getElementById("login-error");
+  const loginBtn = document.getElementById("login-btn");
+  const logoutBtn = document.getElementById("logout-btn");
+
+  function readSession(){
+    try{ return JSON.parse(localStorage.getItem(SESSION_KEY)) || null; }
+    catch(e){ return null; }
   }
+  function writeSession(){
+    try{ localStorage.setItem(SESSION_KEY, JSON.stringify(session)); }catch(e){ /* ignore */ }
+  }
+  function showLogin(){
+    loginBackdrop.classList.add("open");
+    setTimeout(()=> loginUser.focus(), 0);
+  }
+  function hideLogin(){ loginBackdrop.classList.remove("open"); }
+
+  async function sbLogin(username, password){
+    const email = username.trim().toLowerCase() + "@bloconotas.com";
+    const r = await fetch(SB_URL + "/auth/v1/token?grant_type=password", {
+      method: "POST",
+      headers: {apikey: SB_KEY, "Content-Type": "application/json"},
+      body: JSON.stringify({email, password})
+    });
+    if(!r.ok) return false;
+    const j = await r.json();
+    session = {username: username.trim().toLowerCase(), access_token: j.access_token, refresh_token: j.refresh_token};
+    writeSession();
+    return true;
+  }
+
+  async function refreshSession(){
+    if(!session || !session.refresh_token) return false;
+    const r = await fetch(SB_URL + "/auth/v1/token?grant_type=refresh_token", {
+      method: "POST",
+      headers: {apikey: SB_KEY, "Content-Type": "application/json"},
+      body: JSON.stringify({refresh_token: session.refresh_token})
+    });
+    if(!r.ok) return false;
+    const j = await r.json();
+    session.access_token = j.access_token;
+    session.refresh_token = j.refresh_token;
+    writeSession();
+    return true;
+  }
+
+  async function sbFetch(path, opts = {}, retry = true){
+    const headers = Object.assign({
+      apikey: SB_KEY,
+      Authorization: "Bearer " + session.access_token,
+      "Content-Type": "application/json"
+    }, opts.headers || {});
+    const res = await fetch(SB_URL + "/rest/v1/" + path, Object.assign({}, opts, {headers}));
+    if(res.status === 401 && retry && await refreshSession()) return sbFetch(path, opts, false);
+    return res;
+  }
+
+  async function pushRemote(){
+    if(!session || !remoteReady) return;
+    try{
+      await sbFetch("notas_estado", {
+        method: "POST",
+        headers: {Prefer: "resolution=merge-duplicates"},
+        body: JSON.stringify({dados: {notes, categories}, atualizado_em: new Date().toISOString()})
+      });
+    }catch(e){ /* sem conexão: a próxima alteração tenta de novo */ }
+  }
+
+  function save(){
+    if(!session || !remoteReady) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(pushRemote, 600);
+  }
+
+  window.addEventListener("pagehide", ()=>{
+    if(saveTimer){ clearTimeout(saveTimer); pushRemote(); }
+  });
+
+  async function loadRemote(){
+    const res = await sbFetch("notas_estado?select=dados");
+    if(!res.ok){
+      if(res.status === 401){
+        session = null;
+        try{ localStorage.removeItem(SESSION_KEY); }catch(e){ /* ignore */ }
+        showLogin();
+      }
+      return;
+    }
+    const rows = await res.json();
+    if(rows.length && rows[0].dados && Array.isArray(rows[0].dados.notes)){
+      notes = rows[0].dados.notes;
+      categories = Array.isArray(rows[0].dados.categories) && rows[0].dados.categories.length
+        ? rows[0].dados.categories
+        : DEFAULT_CATEGORIES.map(c=>({...c}));
+      normalize();
+    } else {
+      notes = [];
+      categories = DEFAULT_CATEGORIES.map(c=>({...c}));
+      if(session.username === LEGACY_USER){ load(); } // herda as notas antigas deste navegador
+    }
+    remoteReady = true;
+    render();
+    if(!rows.length && session.username === LEGACY_USER) pushRemote();
+  }
+
+  async function startSession(){
+    session = readSession();
+    if(!session){ showLogin(); return; }
+    hideLogin();
+    await loadRemote();
+  }
+
+  loginForm.addEventListener("submit", async (e)=>{
+    e.preventDefault();
+    loginError.textContent = "";
+    loginBtn.disabled = true;
+    const ok = await sbLogin(loginUser.value, loginPass.value).catch(()=> false);
+    loginBtn.disabled = false;
+    loginPass.value = "";
+    if(!ok){ loginError.textContent = "Usuário ou senha inválidos."; return; }
+    hideLogin();
+    await loadRemote();
+  });
+
+  logoutBtn.addEventListener("click", ()=>{
+    clearTimeout(saveTimer);
+    session = null;
+    remoteReady = false;
+    try{ localStorage.removeItem(SESSION_KEY); }catch(e){ /* ignore */ }
+    notes = [];
+    categories = DEFAULT_CATEGORIES.map(c=>({...c}));
+    render();
+    showLogin();
+  });
 
   const MONTHS_FULL = ["Janeiro","Fevereiro","Março","Abril","Maio","Junho","Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"];
   let calendarViewYear, calendarViewMonth;
@@ -1643,9 +1847,8 @@
   });
 
   loadTheme();
-  load();
-  render();
   renderCalendar();
+  startSession();
   setInterval(renderCalendar, 60000);
 
   document.getElementById("cal-prev").addEventListener("click", ()=>{
