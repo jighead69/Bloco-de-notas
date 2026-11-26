@@ -988,7 +988,7 @@
       <ul class="done-list" id="done-list"></ul>
     </div>
 
-    <footer>Salvo na sua conta · <span id="logout-btn" style="text-decoration:underline;cursor:pointer;">sair</span></footer>
+    <footer>Salvo na sua conta · <span id="sync-status"></span> <span id="logout-btn" style="text-decoration:underline;cursor:pointer;">sair</span></footer>
   </div>
 
   <div class="login-backdrop" id="login-backdrop">
@@ -1091,6 +1091,7 @@
 
   function saveTheme(){
     try{ localStorage.setItem(THEME_KEY, currentTheme); }catch(e){ /* ignore */ }
+    save();
   }
 
   function renderThemePopover(){
@@ -1106,6 +1107,7 @@
         currentTheme = t.id;
         document.documentElement.setAttribute("data-theme", currentTheme);
         saveTheme();
+        save();
         themePopoverOpen = false;
         renderThemePopover();
       });
@@ -1250,15 +1252,30 @@
     return res;
   }
 
+  const syncStatus = document.getElementById("sync-status");
+  function setStatus(text){ if(syncStatus) syncStatus.textContent = text; }
+
   async function pushRemote(){
     if(!session || !remoteReady) return;
+    setStatus("salvando...");
     try{
-      await sbFetch("notas_estado", {
+      const res = await sbFetch("notas_estado", {
         method: "POST",
         headers: {Prefer: "resolution=merge-duplicates"},
-        body: JSON.stringify({dados: {notes, categories}, atualizado_em: new Date().toISOString()})
+        body: JSON.stringify({
+          dados: {notes, categories, tema: currentTheme},
+          atualizado_em: new Date().toISOString()
+        })
       });
-    }catch(e){ /* sem conexão: a próxima alteração tenta de novo */ }
+      if(res.ok){ setStatus("salvo"); }
+      else {
+        console.error("Erro ao salvar:", res.status, await res.text());
+        setStatus("erro ao salvar");
+      }
+    }catch(e){
+      console.error("Erro ao salvar:", e);
+      setStatus("sem conexão");
+    }
   }
 
   function save(){
@@ -1292,6 +1309,11 @@
       notes = [];
       categories = DEFAULT_CATEGORIES.map(c=>({...c}));
       if(session.username === LEGACY_USER){ load(); } // herda as notas antigas deste navegador
+    }
+    const temaSalvo = rows.length && rows[0].dados && rows[0].dados.tema;
+    if(temaSalvo && THEMES.find(t=>t.id===temaSalvo)){
+      currentTheme = temaSalvo;
+      document.documentElement.setAttribute("data-theme", currentTheme);
     }
     remoteReady = true;
     render();
